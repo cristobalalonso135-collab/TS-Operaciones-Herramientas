@@ -37,6 +37,7 @@ import {
   getNegativosZonasForMonth,
   isNegativosTargetLine,
 } from '@/lib/budget-processor';
+import { excelDateCell, isExcelDateCell } from '@/lib/excel-date';
 import {
   BUDGET_SESSION_VERSION,
   clearBudgetSession,
@@ -95,16 +96,9 @@ function getAllDates(data: MonthData[]): string[] {
   return data.flatMap((month) => month.lines[0]?.dias.map((day) => day.fecha) || []);
 }
 
-function formatDateHeader(dateValue: string): string {
-  const date = new Date(dateValue);
-  const day = String(date.getUTCDate()).padStart(2, '0');
-  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
-  const year = date.getUTCFullYear();
-
-  return `${day}/${month}/${year}`;
-}
-
 function normalizeDateHeaderValue(value: any): string | null {
+  if (isExcelDateCell(value)) return normalizeDateHeaderValue(value.v);
+
   if (value instanceof Date && !Number.isNaN(value.getTime())) {
     const day = String(value.getDate()).padStart(2, '0');
     const month = String(value.getMonth() + 1).padStart(2, '0');
@@ -227,8 +221,13 @@ function mergeWideSheet(historyRows: any[][] | undefined, generatedRows: any[][]
   const newDateKeys = new Set<string>();
 
   header.forEach((cell, index) => {
+    if (index < 4) return;
     const key = normalizeDateHeaderValue(cell);
-    if (key) dateColumnByKey.set(key, index);
+    if (!key) return;
+    dateColumnByKey.set(key, index);
+    // Toda cabecera de fecha sale como fecha real de Excel, aunque en el histórico viniera como texto.
+    const [day, month, year] = key.split('/');
+    header[index] = excelDateCell(`${year}-${month}-${day}`);
   });
 
   generatedDates.forEach((dateKey, generatedIndex) => {
@@ -430,7 +429,7 @@ function buildFySheetData(data: MonthData[], kind: 'facturacion' | 'cogs') {
   });
 
   return [
-    ['id_vertical', 'nombre', 'zona_equipaciones', 'cod_mercado', ...allDates.map(formatDateHeader)],
+    ['id_vertical', 'nombre', 'zona_equipaciones', 'cod_mercado', ...allDates.map(excelDateCell)],
     ...Array.from(rowsByKey.values()).map((row) => [
       row.idVertical,
       row.nombre,

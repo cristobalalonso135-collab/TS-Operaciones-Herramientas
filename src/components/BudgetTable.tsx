@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import { useMemo, useState } from 'react';
 import { BudgetLineDaily } from '@/lib/budget-processor';
 import { getHolidayName } from '@/lib/holidays';
+import { excelDateCell } from '@/lib/excel-date';
 import { ArrowDown, ArrowUp, ArrowUpDown, Download } from 'lucide-react';
 
 interface BudgetTableProps {
@@ -261,7 +262,7 @@ export default function BudgetTable({ data, mesFiscal }: BudgetTableProps) {
     });
 
     return [
-      ['id_vertical', 'nombre', 'zona_equipaciones', 'cod_mercado', ...days.map((day) => formatDateHeader(day.fecha))],
+      ['id_vertical', 'nombre', 'zona_equipaciones', 'cod_mercado', ...days.map((day) => excelDateCell(day.fecha))],
       ...Array.from(rowsByKey.values()).map((row) => [
         row.idVertical,
         row.nombre,
