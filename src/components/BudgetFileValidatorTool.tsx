@@ -78,7 +78,8 @@ interface CogsDayIssue {
   key: string;
   line: string;
   date: string;
-  type: 'Facturación sin COGS' | 'COGS sin facturación' | 'COGS ≠ % budget' | 'Facturación 0 con COGS';
+  type: 'Facturación sin COGS' | 'COGS sin facturación' | 'COGS ≠ % budget' | 'Facturación 0 con COGS' | 'COGS negativo en negativos';
+  negativosLine?: boolean;
   facturacion: number | null;
   cogs: number | null;
   expected?: number | null;
@@ -233,6 +234,18 @@ function parseExcelCell(ref: string): { col: number; row: number } | null {
 }
 
 function dayIssueFixMeta(issue: Omit<CogsDayIssue, 'fixable' | 'instruction'>): Pick<CogsDayIssue, 'fixable' | 'instruction'> {
+  if (issue.type === 'COGS negativo en negativos') {
+    return {
+      fixable: false,
+      instruction: 'El negativo ha restado COGS en vez de margen (lógica antigua): regenera el diario con la app y vuelve a exportar',
+    };
+  }
+  if (issue.type === 'Facturación sin COGS' && issue.negativosLine) {
+    return {
+      fixable: false,
+      instruction: 'Línea con negativos: su COGS no sigue el % del budget, rellénalo desde el diario generado por la app',
+    };
+  }
   if (issue.type === 'Facturación sin COGS') {
     const fixable = !!issue.cellCogs && issue.expected !== null && issue.expected !== undefined;
     return {
@@ -304,6 +317,16 @@ function normalizeVerticalId(value: unknown): string {
 
 function lineKey(parts: Array<unknown>): string {
   return parts.map((part) => normalizeText(part)).join('|');
+}
+
+/**
+ * Fútbol Emotion · Equipaciones: son las líneas donde la app aplica negativos. En ellas el
+ * negativo resta margen (no COGS), así que el COGS diario no es facturación × % del budget:
+ * se congela el de antes de los negativos. Solo el total del mes debe cuadrar con el budget.
+ */
+function isNegativosKey(key: string): boolean {
+  const [verticalId, medio] = key.split('|');
+  return verticalId === '1' && medio === 'equipaciones';
 }
 
 function monthStartFromLabel(value: unknown, fyStartYear: number): string | null {
@@ -580,6 +603,7 @@ function buildDailyMonthTotals(
     const planLine = plan?.get(monthKey);
     const cogsRate = planLine?.cogsRate ?? null;
     const label = fact?.label || cogs?.label || baseKey;
+    const negativosLine = isNegativosKey(baseKey);
 
     if (hasFact && !hasCogs) {
       if (month) month.daysFactWithoutCogs += 1;
@@ -588,6 +612,7 @@ function buildDailyMonthTotals(
         line: label,
         date,
         type: 'Facturación sin COGS',
+        negativosLine,
         facturacion: factValue,
         cogs: null,
         expected: factValue !== null && cogsRate !== null ? roundMoney(factValue * cogsRate) : null,
@@ -617,7 +642,7 @@ function buildDailyMonthTotals(
 
     if (!hasFact && !hasCogs) return;
 
-    if (factValue === 0 && Math.abs(cogsValue || 0) > CENTIMO) {
+    if (factValue === 0 && !negativosLine && Math.abs(cogsValue || 0) > CENTIMO) {
       pushDayIssue(dayIssues, {
         key: `${dayKey}|zero-fact`,
         line: label,
@@ -631,6 +656,26 @@ function buildDailyMonthTotals(
         cellFact: fact?.cell,
         cellCogs: cogs?.cell,
       });
+      return;
+    }
+
+    if (negativosLine) {
+      // No se exige COGS = facturación × %: solo que el negativo no haya rebajado el coste.
+      if (cogsValue !== null && cogsValue < -CENTIMO) {
+        pushDayIssue(dayIssues, {
+          key: `${dayKey}|neg-cogs`,
+          line: label,
+          date,
+          type: 'COGS negativo en negativos',
+          negativosLine,
+          facturacion: factValue,
+          cogs: cogsValue,
+          expected: null,
+          cogsRate,
+          cellFact: fact?.cell,
+          cellCogs: cogs?.cell,
+        });
+      }
       return;
     }
 
@@ -894,6 +939,8 @@ function buildCogsMonthMismatches(
       instruction = 'Está en el diario y no en el budget general: no autoajusto sin % del budget';
     } else if (status !== 'ok' && !fixable) {
       instruction = 'Sin días de facturación en el diario para recalcular COGS';
+    } else if (status !== 'ok' && isNegativosKey(key)) {
+      instruction = `${desfaseInstruction(diff)}. Línea con negativos: si lo marcas, escalo el COGS del mes al budget manteniendo su reparto diario`;
     } else if (status !== 'ok') {
       instruction = `${desfaseInstruction(diff)}. Si lo marcas, recalculo COGS del mes con el % del budget (mismo día que facturación)`;
     }
@@ -997,7 +1044,8 @@ function buildSelectedCogsCorrection(
       return;
     }
 
-    const monthBuckets = new Map<string, Array<{ index: number; date: string; expected: number | null }>>();
+    const negativosLine = isNegativosKey(baseKey);
+    const monthBuckets = new Map<string, Array<{ index: number; date: string; expected: number | null; fact: number | null; current: number | null }>>();
 
     cogsDateColumns.forEach(({ index, date }) => {
       const monthStart = `${date.slice(0, 7)}-01`;
@@ -1010,7 +1058,7 @@ function buildSelectedCogsCorrection(
       const fact = factIndex === undefined ? null : numericValue(factRow[factIndex]);
       const expected = fact === null ? null : roundMoney(fact * planLine.cogsRate);
       const bucket = monthBuckets.get(monthStart) || [];
-      bucket.push({ index, date, expected });
+      bucket.push({ index, date, expected, fact, current: numericValue(cogsRow[index]) });
       monthBuckets.set(monthStart, bucket);
     });
 
@@ -1028,7 +1076,25 @@ function buildSelectedCogsCorrection(
       const sorted = [...bucket].sort((a, b) => a.date.localeCompare(b.date));
       const filledIndexes: number[] = [];
 
-      sorted.forEach((item) => {
+      if (negativosLine) {
+        // COGS congelado por los negativos: no se recalcula con el %, se escala el reparto existente.
+        const scalable = sorted.filter((item) => item.fact !== null && item.current !== null);
+        const currentTotal = roundMoney(scalable.reduce((sum, item) => sum + (item.current || 0), 0));
+        if (scalable.length === 0 || Math.abs(currentTotal) <= CENTIMO) {
+          skippedLines.push(`${label} · ${displayMonth(monthStart)}: línea con negativos sin COGS diario que escalar`);
+          return;
+        }
+        const factor = planLine.cogs / currentTotal;
+        sorted.forEach((item) => {
+          if (item.fact === null) {
+            writeCogsCell(rowIndex, item.index, null);
+            return;
+          }
+          if (item.current === null) return;
+          writeCogsCell(rowIndex, item.index, roundMoney(item.current * factor));
+          filledIndexes.push(item.index);
+        });
+      } else sorted.forEach((item) => {
         if (item.expected === null) {
           writeCogsCell(rowIndex, item.index, null);
           return;
@@ -1483,6 +1549,7 @@ export default function BudgetFileValidatorTool({ onBack, hideBack }: BudgetFile
     issue.type === 'Facturación sin COGS' || issue.type === 'COGS sin facturación' || issue.type === 'Facturación 0 con COGS'
   )).length;
   const dayRateCount = dayIssues.filter((issue) => issue.type === 'COGS ≠ % budget').length;
+  const dayNegCogsCount = dayIssues.filter((issue) => issue.type === 'COGS negativo en negativos').length;
 
   const downloadCogsListado = async () => {
     if (filteredCogsMonthRows.length === 0) return;
@@ -2025,6 +2092,7 @@ export default function BudgetFileValidatorTool({ onBack, hideBack }: BudgetFile
                     <p className="mt-1 text-sm text-[var(--text-secondary)]">
                       Compara cada línea/mes de COGS del diario PBI contra el budget.
                       Marca, aplica (mismo día + % del budget) y descarga. Lo no marcado no se toca.
+                      En Fútbol Emotion · Equipaciones se escala el COGS que ya hay, para no deshacer los negativos.
                     </p>
                     <p className="mt-2 text-xs text-[var(--text-secondary)]">
                       Desfases mes: {cogsMismatchRows.length} · Autoajustables: {cogsFixableCount} · Marcadas: {selectedCogsCount}
@@ -2164,10 +2232,12 @@ export default function BudgetFileValidatorTool({ onBack, hideBack }: BudgetFile
                     <h3 className="text-lg font-semibold">COGS vs facturación · por celda</h3>
                     <p className="mt-1 text-sm text-[var(--text-secondary)]">
                       Cada celda del diario PBI: mismo día, sin huecos, COGS = facturación × % del budget.
+                      Excepción: Fútbol Emotion · Equipaciones, donde los negativos restan margen y el COGS no sigue el %; ahí solo se revisa que el COGS no sea negativo.
                       Marca incidencias, aplica y descarga. Lo no marcado no se toca.
                     </p>
                     <p className="mt-2 text-xs text-[var(--text-secondary)]">
                       Incidencias: {dayIssues.length} · Huecos: {dayGapCount} · % distinto: {dayRateCount}
+                      {dayNegCogsCount > 0 ? ` · COGS negativo en negativos: ${dayNegCogsCount}` : ''}
                       {' · '}Autoajustables: {dayFixableCount} · Marcadas: {selectedDayCount}
                     </p>
                   </div>

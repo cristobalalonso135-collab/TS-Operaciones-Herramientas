@@ -130,14 +130,6 @@ function reconcileDailyValues(
   };
 }
 
-function applyLineMarginRate(dias: BudgetDayValue[], line: BudgetLineInput): BudgetDayValue[] {
-  const marginRate = line.importe !== 0 ? line.margen_bruto / line.importe : 0;
-  return dias.map((day) => ({
-    ...day,
-    margen: day.importe * marginRate,
-  }));
-}
-
 export function isNegativosTargetLine(line: Pick<BudgetLineInput, 'vertical' | 'medio_venta'>): boolean {
   const vertical = normalizeText(line.vertical);
   const medioVenta = normalizeText(line.medio_venta);
@@ -487,8 +479,15 @@ export function step2_negativos(
         return d;
       });
 
-      const proportionalMarginDias = applyLineMarginRate(newDias, line);
-      const reconciled = reconcileDailyValues(proportionalMarginDias, line.importe, line.margen_bruto);
+      // El negativo es facturación perdida sin devolución de producto: el COGS de cada día
+      // se congela tal y como estaba antes de los negativos y el margen sale de la resta.
+      // Como la facturación del mes no cambia (lo restado se devuelve) y el COGS tampoco,
+      // el margen del mes sigue siendo el del budget.
+      const diasConMargen = newDias.map((d, i) => {
+        const cogsCongelado = line.dias[i].importe - line.dias[i].margen;
+        return { ...d, margen: d.importe - cogsCongelado };
+      });
+      const reconciled = reconcileDailyValues(diasConMargen, line.importe, line.margen_bruto);
 
       return {
         ...line,

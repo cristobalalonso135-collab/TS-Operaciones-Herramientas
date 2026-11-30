@@ -35,7 +35,14 @@ import {
   defaultWeeklyWeightConfig,
   FISCAL_MONTHS_ORDER,
   getNegativosZonasForMonth,
+  isNegativosTargetLine,
 } from '@/lib/budget-processor';
+import {
+  BUDGET_SESSION_VERSION,
+  clearBudgetSession,
+  loadBudgetSession,
+  saveBudgetSession,
+} from '@/lib/budget-storage';
 import { Download, FileSpreadsheet, Lock, Shuffle, Unlock } from 'lucide-react';
 
 const ALL_MONTHS = 'ALL';
@@ -73,6 +80,15 @@ function formatCurrency(n: number): string {
 
 function formatPercent(n: number): string {
   return `${n.toLocaleString('de-DE', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
+}
+
+function formatSavedAt(iso: string): string {
+  return new Date(iso).toLocaleString('es-ES', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 function getAllDates(data: MonthData[]): string[] {
@@ -397,9 +413,15 @@ function buildFySheetData(data: MonthData[], kind: 'facturacion' | 'cogs') {
         return;
       }
 
+      // Las líneas con negativos llevan su propio margen diario (COGS congelado): se exporta
+      // COGS = facturación − margen del día. El resto mantiene el % lineal de la línea.
+      const usesDailyMargin = isNegativosTargetLine(line);
+
       line.dias.forEach((day) => {
         if (!day.is_working && day.importe === 0) return;
-        const value = isCogs ? day.importe * (1 - marginRate) : day.importe;
+        const value = isCogs
+          ? (usesDailyMargin ? day.importe - day.margen : day.importe * (1 - marginRate))
+          : day.importe;
         row.valuesByDate.set(day.fecha, (row.valuesByDate.get(day.fecha) || 0) + value);
       });
 
@@ -441,8 +463,75 @@ export default function Home() {
   const [applyMessage, setApplyMessage] = useState<string | null>(null);
   const [weeklyMessage, setWeeklyMessage] = useState<string | null>(null);
   const [historicalWorkbook, setHistoricalWorkbook] = useState<HistoricalWorkbook | null>(null);
+  const [budgetFileName, setBudgetFileName] = useState<string | null>(null);
+  const [sessionHydrated, setSessionHydrated] = useState(false);
+  const [sessionSavedAt, setSessionSavedAt] = useState<string | null>(null);
+  const [sessionSaveFailed, setSessionSaveFailed] = useState(false);
 
-  const handleFileLoaded = useCallback((data: any[][], _fileName: string) => {
+  // Recupera la última sesión guardada en este navegador (datos, negativos, índices y meses cerrados).
+  useEffect(() => {
+    let cancelled = false;
+    loadBudgetSession().then((session) => {
+      if (cancelled) return;
+      if (session) {
+        setBudgetFileName(session.fileName);
+        setTotalLines(session.totalLines);
+        setStep0Data(session.step0Data);
+        setStep1Data(session.step1Data);
+        setStep2Data(session.step2Data);
+        setStep3Data(session.step3Data);
+        setClosedMonths(session.closedMonths);
+        setNegativosConfig(session.negativosConfig);
+        setWeeklyConfig(session.weeklyConfig);
+        setWeeklyAppliedMonths(session.weeklyAppliedMonths);
+        setCurrentStep(session.currentStep);
+        setSelectedMonth(session.selectedMonth);
+        setSessionSavedAt(session.savedAt);
+      }
+      setSessionHydrated(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!sessionHydrated) return;
+    if (!step0Data) {
+      clearBudgetSession();
+      setSessionSavedAt(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const savedAt = new Date().toISOString();
+      saveBudgetSession({
+        version: BUDGET_SESSION_VERSION,
+        savedAt,
+        fileName: budgetFileName,
+        totalLines,
+        currentStep,
+        selectedMonth,
+        step0Data,
+        step1Data,
+        step2Data,
+        step3Data,
+        closedMonths,
+        negativosConfig,
+        weeklyConfig,
+        weeklyAppliedMonths,
+      }).then((ok) => {
+        setSessionSaveFailed(!ok);
+        if (ok) setSessionSavedAt(savedAt);
+      });
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [
+    sessionHydrated, budgetFileName, totalLines, currentStep, selectedMonth,
+    step0Data, step1Data, step2Data, step3Data,
+    closedMonths, negativosConfig, weeklyConfig, weeklyAppliedMonths,
+  ]);
+
+  const handleFileLoaded = useCallback((data: any[][], fileName: string) => {
     const parsed = parseExcelData(data);
     const processed = processFullBudget(parsed);
     const negConfig: Record<string, NegativosConfig> = {};
@@ -454,6 +543,7 @@ export default function Home() {
       weekConfig[month.mes_fiscal] = defaultWeeklyWeightConfig(month);
     });
 
+    setBudgetFileName(fileName);
     setTotalLines(parsed.length);
     setStep0Data(processed);
     setStep1Data(null);
@@ -878,6 +968,15 @@ export default function Home() {
             <p className="text-xs font-medium uppercase tracking-[0.18em] text-[var(--text-muted)]">Budget</p>
             <h2 className="mt-1 text-2xl font-semibold tracking-tight">{STEPS[currentStep].name}</h2>
             <p className="mt-1 text-sm text-[var(--text-secondary)]">{STEPS[currentStep].description}</p>
+            {step0Data && (
+              <p className={`mt-1 text-xs ${sessionSaveFailed ? 'text-[var(--danger)]' : 'text-[var(--text-muted)]'}`}>
+                {sessionSaveFailed
+                  ? 'No se ha podido guardar en este navegador: si recargas, se pierde lo configurado.'
+                  : sessionSavedAt
+                    ? `Guardado en este navegador · ${formatSavedAt(sessionSavedAt)}`
+                    : 'Guardando…'}
+              </p>
+            )}
           </div>
           {activeData && currentStep !== 4 && (
             <div className="flex gap-2">
@@ -904,7 +1003,9 @@ export default function Home() {
             <FileUpload
               onFileLoaded={handleFileLoaded}
               loaded={Boolean(step0Data)}
+              loadedName={budgetFileName || undefined}
               onClear={() => {
+                setBudgetFileName(null);
                 setStep0Data(null);
                 setStep1Data(null);
                 setStep2Data(null);
