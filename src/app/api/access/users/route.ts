@@ -3,6 +3,9 @@ import { asUser, type AccessUser } from '@/lib/access-model';
 import { requireAdminSession } from '@/lib/access-session';
 import { loadAccessDirectory, saveAccessDirectory } from '@/lib/access-store';
 
+// Lee Supabase: nunca se genera al compilar, solo al recibir la petición.
+export const dynamic = 'force-dynamic';
+
 function requireAdmin() {
   return requireAdminSession();
 }
