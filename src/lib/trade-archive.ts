@@ -11,9 +11,9 @@ DROP POLICY IF EXISTS trade_terms_read ON storage.objects;
 DROP POLICY IF EXISTS trade_terms_insert ON storage.objects;
 DROP POLICY IF EXISTS trade_terms_delete ON storage.objects;
 
-CREATE POLICY trade_terms_read ON storage.objects FOR SELECT USING (bucket_id = '${TRADE_ARCHIVE_BUCKET}');
-CREATE POLICY trade_terms_insert ON storage.objects FOR INSERT WITH CHECK (bucket_id = '${TRADE_ARCHIVE_BUCKET}');
-CREATE POLICY trade_terms_delete ON storage.objects FOR DELETE USING (bucket_id = '${TRADE_ARCHIVE_BUCKET}');`;
+CREATE POLICY trade_terms_read ON storage.objects FOR SELECT TO authenticated USING (bucket_id = '${TRADE_ARCHIVE_BUCKET}');
+CREATE POLICY trade_terms_insert ON storage.objects FOR INSERT TO authenticated WITH CHECK (bucket_id = '${TRADE_ARCHIVE_BUCKET}');
+CREATE POLICY trade_terms_delete ON storage.objects FOR DELETE TO authenticated USING (bucket_id = '${TRADE_ARCHIVE_BUCKET}');`;
 
 export const ARCHIVE_FORMS = ['Credit note', 'Producto', 'En factura', 'Otro'] as const;
 export type ArchiveForm = (typeof ARCHIVE_FORMS)[number];
